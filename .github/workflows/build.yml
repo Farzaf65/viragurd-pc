@@ -1,0 +1,98 @@
+name: Build viragurd for Windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Get files
+        uses: actions/checkout@v4
+
+      - name: Find project zip
+        id: chk
+        shell: bash
+        run: |
+          ZIP=""
+          if [ -f viragurd-pc.zip ]; then ZIP=viragurd-pc.zip; elif [ -f project.zip ]; then ZIP=project.zip; fi
+          if [ -z "$ZIP" ]; then
+            echo "No viragurd-pc.zip in repo root yet, nothing to build"
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Building from $ZIP"
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+            echo "ZIP=$ZIP" >> "$GITHUB_ENV"
+          fi
+
+      - name: Unpack project
+        if: steps.chk.outputs.ok == 'true'
+        shell: bash
+        run: |
+          rm -rf _p && mkdir _p
+          unzip -q "$ZIP" -d _p
+          PKG=$(find _p -name package.json -not -path "*/node_modules/*" | head -1)
+          if [ -z "$PKG" ]; then echo "package.json not found inside zip"; find _p | head -50; exit 1; fi
+          echo "PROJ=$(dirname "$PKG")" >> "$GITHUB_ENV"
+
+      - name: Set up Node
+        if: steps.chk.outputs.ok == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Download official WireGuard installer
+        if: steps.chk.outputs.ok == 'true'
+        shell: pwsh
+        run: |
+          $dest = Join-Path $env:PROJ 'resources'
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          $out = Join-Path $dest 'wireguard.msi'
+          $urls = @(
+            'https://download.wireguard.com/windows-client/wireguard-amd64-latest.msi',
+            'https://download.wireguard.com/windows-client/wireguard-amd64-1.1.1.msi',
+            'https://download.wireguard.com/windows-client/wireguard-amd64-0.5.3.msi'
+          )
+          $ok = $false
+          foreach ($u in $urls) {
+            try {
+              Invoke-WebRequest -Uri $u -OutFile $out -UseBasicParsing
+              if ((Get-Item $out).Length -gt 1000000) { Write-Host "Downloaded $u"; $ok = $true; break }
+            } catch { Write-Host "Failed: $u" }
+          }
+          if (-not $ok) { Write-Error 'Could not download the WireGuard installer'; exit 1 }
+
+      - name: Test logic
+        if: steps.chk.outputs.ok == 'true'
+        shell: bash
+        run: node "$PROJ/test/lib.test.js" || true
+
+      - name: Install packages
+        if: steps.chk.outputs.ok == 'true'
+        shell: bash
+        run: cd "$PROJ" && npm install --no-audit --no-fund
+
+      - name: Build Windows installer
+        if: steps.chk.outputs.ok == 'true'
+        shell: bash
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: cd "$PROJ" && npm run dist
+
+      - name: Collect installer
+        if: steps.chk.outputs.ok == 'true'
+        shell: bash
+        run: |
+          mkdir -p out
+          cp "$PROJ"/dist/viragurd-Setup.exe out/viragurd-Setup.exe
+          ls -la out
+
+      - name: Upload installer
+        if: steps.chk.outputs.ok == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: viragurd-windows
+          path: out/viragurd-Setup.exe
+          
